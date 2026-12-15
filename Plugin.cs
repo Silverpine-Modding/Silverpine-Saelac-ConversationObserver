@@ -1,607 +1,310 @@
+using System;
+using System.Collections.Generic;
+using System.Threading.Tasks;
 using BepInEx;
 using HarmonyLib;
 using Silverpine.ModdingTools;
-using System;
-using System.Collections.Generic;
-using System.Linq;
-using System.Reflection;
-using System.Text.RegularExpressions;
-using System.Threading.Tasks;
-using TMPro;
 using UnityEngine;
-using UnityEngine.UI;
 
 namespace ConversationObserver;
 
 [BepInPlugin(PluginGuid, PluginName, PluginVersion)]
-[BepInDependency(
-    Silverpine.ModdingTools.Plugin.PluginGuid,
-    "1.9.3")]
+[BepInDependency(Silverpine.ModdingTools.Plugin.PluginGuid, "1.9.3")]
 public sealed class Plugin : BaseUnityPlugin
 {
     public const string PluginGuid = "salt.silverpine.conversationobserver";
     public const string PluginName = "Conversation Observer";
-    public const string PluginVersion = "1.0.5";
-
-    private Harmony _harmony;
+    public const string PluginVersion = "1.0.6";
 
     private void Awake()
     {
-        ConversationObserverController.RegisterAction();
-        _harmony = new Harmony(PluginGuid);
-        _harmony.PatchAll();
+        // The main-menu host is destroyed on New Game. Only roll back a failed startup.
+        var harmony = new Harmony(PluginGuid);
+        try
+        {
+            harmony.PatchAll(typeof(Plugin).Assembly);
+            ConversationObserverController.Register();
+        }
+        catch
+        {
+            DialogueActions.UnregisterOwner(PluginGuid);
+            DialoguePromptTransforms.UnregisterOwner(PluginGuid);
+            harmony.UnpatchSelf();
+            throw;
+        }
     }
-
 }
 
-internal static class ConversationObserverController
+internal static partial class ConversationObserverController
 {
-    private const float PortraitSideOffsetX = 177f;
-    private const string StepAwayActionId =
-        Plugin.PluginGuid + ".step-away";
-    private const string AwayPromptTransformId =
-        Plugin.PluginGuid + ".away-prompt";
-    private const string ActingButtonPrefix = "Speak as ";
-
-    private static readonly FieldInfo InputField =
-        AccessTools.Field(typeof(DialogBox), "inputField");
-    private static readonly FieldInfo TalkButtonField =
-        AccessTools.Field(typeof(DialogBox), "talkButton");
-    private static readonly FieldInfo GlobalCanvasField =
-        AccessTools.Field(typeof(DialogBox), "globalCanvasGroup");
-    private static readonly FieldInfo NpcDialogSpriteField =
-        AccessTools.Field(typeof(NeuralNPC), "dialogSprite");
-    private static NeuralNPC _lastActingNpc;
-
+    private static DialogBox box;
+    private static List<NeuralNPC> group;
+    private static NeuralNPC queued;
+    private static string playerDraft;
     internal static bool IsPlayerAway { get; private set; }
 
-    internal static void RegisterAction()
+    private static bool Observing => IsPlayerAway && box != null && box.isOpen
+        && box == DialogBox.Instance && ReferenceEquals(group, NeuralNPC.multiDialogParticipants)
+        && !SerializationManager.loadingSave;
+
+    internal static void Register()
     {
-        DialoguePromptTransforms.Register(
-            Plugin.PluginGuid,
-            new DialoguePromptTransformDefinition
+        DialoguePromptTransforms.Register(Plugin.PluginGuid, new DialoguePromptTransformDefinition
+        {
+            Id = Plugin.PluginGuid + ".away-prompt",
+            Order = -1000,
+            IsActive = context => Observing && Member(context.Npc),
+            TransformText = (context, section, text) => section == DialoguePromptTextSection.Environment
+                ? AwayPrompt.Transform(text, PlayerName, context.Npc.GetFinalName()) : text
+        });
+        DialogueActions.Register(Plugin.PluginGuid, new DialogueActionDefinition
+        {
+            Id = Plugin.PluginGuid + ".step-away",
+            Label = "Step Away",
+            Order = -200,
+            RequireNpc = true,
+            AllowInContinueOnlyMode = true,
+            IsVisible = context => CanStepAway(context.DialogBox, context.Npc),
+            // The menu closes asynchronously. Its original speaker may be gone.
+            OnSelected = context =>
             {
-                Id = AwayPromptTransformId,
-                Order = -1000,
-                IsActive = _ => IsPlayerAway,
-                // Keep every historical turn, including earlier player input.
-                // Departure changes current presence, not conversation memory.
-                TransformText = TransformAwayPromptText
-            });
-        DialogueActions.Register(
-            Plugin.PluginGuid,
-            new DialogueActionDefinition
-            {
-                Id = StepAwayActionId,
-                Label = "Step Away",
-                Order = -200,
-                RequireNpc = true,
-                IsVisible = _ =>
-                    !IsPlayerAway && GetParticipants().Count >= 2,
-                OnSelected = _ => StepAway()
-            });
+                if (context.DialogBox == DialogBox.Instance && context.Npc == NeuralNPC.currentActiveDialogNeuralNPC)
+                    StepAway();
+            }
+        });
     }
+
+    private static string PlayerName => Player.Instance != null &&
+        !string.IsNullOrWhiteSpace(Player.Instance.playerName) ? Player.Instance.playerName : "The player";
+
+    private static bool Member(NeuralNPC npc) => npc != null && group.Contains(npc);
+
+    private static bool HasPair(List<NeuralNPC> participants)
+    {
+        if (participants == null || participants.Count < 2) return false;
+        NeuralNPC first = null;
+        foreach (var npc in participants)
+        {
+            if (npc == null) continue;
+            if (first == null) first = npc;
+            else if (npc != first) return true;
+        }
+        return false;
+    }
+
+    private static bool CanStepAway(DialogBox dialog, NeuralNPC npc) =>
+        !IsPlayerAway && dialog != null && dialog == DialogBox.Instance && dialog.isOpen
+        && !dialog.endDialogQueued && !SerializationManager.loadingSave
+        && npc != null && npc == NeuralNPC.currentActiveDialogNeuralNPC
+        && groupInput && HasPair(NeuralNPC.multiDialogParticipants)
+        && NeuralNPC.multiDialogParticipants.Contains(npc);
 
     private static void StepAway()
     {
-        List<NeuralNPC> participants = GetParticipants();
-        if (IsPlayerAway)
+        var dialog = DialogBox.Instance;
+        var active = NeuralNPC.currentActiveDialogNeuralNPC;
+        if (!CanStepAway(dialog, active) || !Ready(dialog)) return;
+        var participants = NeuralNPC.multiDialogParticipants;
+        var names = new List<string>(participants.Count);
+        for (int i = 0; i < participants.Count; i++)
         {
-            return;
-        }
-        if (participants.Count < 2)
-        {
-            Notify("At least two NPCs must be in the conversation.");
-            return;
-        }
-
-        NeuralNPC nextSpeaker = ChooseNextNpc(
-            NeuralNPC.currentActiveDialogNeuralNPC);
-        if (nextSpeaker == null)
-        {
-            Notify("No other NPC is available to continue the conversation.");
-            return;
-        }
-
-        IsPlayerAway = true;
-        string playerName = GetPlayerName();
-        string participantNames = NeuralNPC.ToAnd(
-            participants.Select(npc => npc.GetFinalName()).ToList());
-        AddSystemTurn(
-            participants,
-            playerName + " stepped away and is no longer present in this "
-            + "conversation. The only present speakers are "
-            + participantNames + ". Do not address, consult, wait for, or "
-            + "select " + playerName + " as a speaker until a system message "
-            + "says that " + playerName + " returned.");
-
-        Notify(
-            playerName + " stepped away. Use Interrupt to rejoin the "
-            + "conversation.");
-        NeuralNPC.OnMultiInputCallback(nextSpeaker, "");
-    }
-
-    internal static NeuralNPC ChooseNextNpc(NeuralNPC speaker)
-    {
-        List<NeuralNPC> participants = GetParticipants();
-        if (participants.Count < 2)
-        {
-            return null;
-        }
-
-        int speakerIndex = participants.IndexOf(speaker);
-        if (speakerIndex < 0)
-        {
-            speakerIndex = participants.IndexOf(
-                NeuralNPC.currentActiveDialogNeuralNPC);
-        }
-
-        for (int offset = 1; offset <= participants.Count; offset++)
-        {
-            int index = speakerIndex < 0
-                ? offset - 1
-                : (speakerIndex + offset) % participants.Count;
-            NeuralNPC candidate = participants[index];
-            if (candidate != speaker || participants.Count == 1)
+            var npc = participants[i];
+            if (npc == null || npc.dialogElements == null)
             {
-                return candidate;
+                Notify("The conversation is changing. Try again when all NPCs are ready.");
+                return;
             }
+            if (participants.IndexOf(npc) == i) names.Add(npc.GetFinalName());
         }
 
-        return participants[0];
-    }
-
-    internal static void RecordAwayContinuationBoundary(
-        NeuralNPC nextSpeaker)
-    {
-        if (!IsPlayerAway || nextSpeaker == null)
-        {
-            return;
-        }
-
-        AddSystemTurn(
-            GetParticipants(),
-            "Only the NPCs still present may speak. Next speaker: "
-            + nextSpeaker.GetFinalName() + ".");
-    }
-
-    private static string TransformAwayPromptText(
-        DialoguePromptContext context,
-        DialoguePromptTextSection section,
-        string text)
-    {
-        string playerName = context.Player != null
-            ? context.Player.playerName
-            : GetPlayerName();
-        if (section == DialoguePromptTextSection.WorldLore)
-        {
-            // Native lore includes long-term conversation memories.
-            return text;
-        }
-
-        // Silverpine prepends compressed memories and event knowledge before
-        // the live environment. Preserve that prefix, even when it mentions
-        // the player; only the current scene needs presence/POV adjustments.
-        const string environmentStart = "\n\nCurrent time: ";
-        int environmentIndex = text.IndexOf(
-            environmentStart,
-            StringComparison.Ordinal);
-        int prefixLength = environmentIndex >= 0 ? environmentIndex + 2 : 0;
-        string memoryPrefix = text.Substring(0, prefixLength);
-        string result = RemovePlayerCharacterBlock(
-            text.Substring(prefixLength),
-            playerName,
-            context.Npc.GetFinalName());
-        result = result.Replace(
-            "POV: Write in second person present tense from "
-            + playerName + "'s point of view.",
-            "POV: Write in third person present tense, centered on the NPCs "
-            + "who are still present.");
-        result = string.Join(
-            "\n",
-            result.Replace("\r\n", "\n")
-                .Split('\n')
-                .Where(line =>
-                    !ContainsPlayerScaffolding(line, playerName)));
-        return memoryPrefix + Regex.Replace(result, "\n{3,}", "\n\n");
-    }
-
-    private static string RemovePlayerCharacterBlock(
-        string text,
-        string playerName,
-        string npcName)
-    {
-        string startMarker =
-            "\n\nThis is the character description of " + playerName
-            + ", the player's character:\n";
-        string endMarker =
-            "\n\nThis is the character description of " + npcName + ":\n";
-        int start = text.IndexOf(startMarker, StringComparison.Ordinal);
-        if (start < 0)
-        {
-            return text;
-        }
-        int end = text.IndexOf(
-            endMarker,
-            start + startMarker.Length,
-            StringComparison.Ordinal);
-        return end >= 0 ? text.Remove(start, end - start) : text;
-    }
-
-    private static bool ContainsPlayerScaffolding(
-        string text,
-        string playerName)
-    {
-        return text.IndexOf(
-                   playerName,
-                   StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf(
-                   "the player",
-                   StringComparison.OrdinalIgnoreCase) >= 0 ||
-               text.IndexOf(
-                   "player's character",
-                   StringComparison.OrdinalIgnoreCase) >= 0;
-    }
-
-    internal static bool TryGetCounterpart(out NeuralNPC counterpart)
-    {
-        counterpart = null;
-        if (!IsPlayerAway)
-        {
-            return false;
-        }
-
-        NeuralNPC speaker = NeuralNPC.currentActiveDialogNeuralNPC;
-        NeuralNPC actingNpc = DialogueInputActors.CurrentNpc;
-        if (actingNpc != null && actingNpc != speaker &&
-            HasLoadedPortrait(actingNpc))
-        {
-            counterpart = actingNpc;
-            return true;
-        }
-
-        List<NeuralNPC> candidates = GetParticipants()
-            .Where(npc => npc != speaker && HasLoadedPortrait(npc))
-            .ToList();
-        if (candidates.Count == 0)
-        {
-            return false;
-        }
-
-        counterpart = candidates[0];
-        return true;
-    }
-
-    private static bool HasLoadedPortrait(NeuralNPC npc)
-    {
-        return npc != null && NpcDialogSpriteField.GetValue(npc) is Sprite;
-    }
-
-    internal static void GetPlayerSidePortraitPlacement(
-        NeuralNPC npc,
-        out float scale,
-        out Vector2 offset)
-    {
-        if (TryGetPlayerCharacterAssets(npc, out CharacterAssetPack assets))
-        {
-            scale = assets.dialogSpriteScale;
-            offset = new Vector2(
-                assets.dialogSpriteOffsetX,
-                assets.dialogSpriteOffsetY);
-            return;
-        }
-
-        scale = npc.dialogSpriteScale;
-        offset = new Vector2(
-            PortraitSideOffsetX - npc.dialogSpriteOffset.x,
-            npc.dialogSpriteOffset.y);
-    }
-
-    private static bool TryGetPlayerCharacterAssets(
-        NeuralNPC npc,
-        out CharacterAssetPack assets)
-    {
-        assets = null;
-        if (npc == null)
-        {
-            return false;
-        }
-
-        CustomNPCHandler handler = npc.GetComponent<CustomNPCHandler>();
-        string definitionName = handler != null
-            ? handler.customContentName
-            : npc.GetFinalName();
-        return !string.IsNullOrWhiteSpace(definitionName)
-            && CustomContentDefinition_NPC.loaded.TryGetValue(
-                definitionName,
-                out CustomContentDefinition_NPC npcDefinition)
-            && npcDefinition.enabled
-            && !string.IsNullOrWhiteSpace(
-                npcDefinition.customPlayerCharacterDefinitionName)
-            && CustomContentDefinition_PlayerCharacter.loaded.TryGetValue(
-                npcDefinition.customPlayerCharacterDefinitionName,
-                out CustomContentDefinition_PlayerCharacter playerDefinition)
-            && (assets = playerDefinition.assets) != null;
-    }
-
-    internal static void UpdateActingInput()
-    {
-        if (!IsPlayerAway || DialogBox.Instance == null ||
-            !DialogBox.Instance.isOpen)
-        {
-            return;
-        }
-
-        var input = (TMP_InputField)InputField.GetValue(DialogBox.Instance);
-        var talkButton = (Button)TalkButtonField.GetValue(DialogBox.Instance);
-        if (input == null || talkButton == null)
-        {
-            return;
-        }
-
-        TextMeshProUGUI label =
-            talkButton.GetComponentInChildren<TextMeshProUGUI>();
-        if (GetParticipants().Count < 2)
-        {
-            bool wasWaitingForNpc =
-                talkButton.gameObject.activeSelf && label != null &&
-                (string.Equals(
-                     label.text,
-                     "Continue",
-                     StringComparison.OrdinalIgnoreCase) ||
-                 label.text.StartsWith(
-                     ActingButtonPrefix,
-                     StringComparison.OrdinalIgnoreCase));
-            Rejoin();
-            if (wasWaitingForNpc)
-            {
-                DialogBox.Instance.StopContinueOnlyMode();
-            }
-            return;
-        }
-
-        if (!talkButton.gameObject.activeSelf)
-        {
-            return;
-        }
-
-        if (label == null ||
-            (!string.Equals(
-                 label.text,
-                 "Continue",
-                 StringComparison.OrdinalIgnoreCase) &&
-             !label.text.StartsWith(
-                 ActingButtonPrefix,
-                 StringComparison.OrdinalIgnoreCase)))
-        {
-            return;
-        }
-
-        NeuralNPC actingNpc = DialogueInputActors.CurrentNpc;
-        if (!ReferenceEquals(actingNpc, _lastActingNpc) &&
-            !DialogBox.Instance.playerSwitchAnimationPlaying)
-        {
-            NeuralNPC active = NeuralNPC.currentActiveDialogNeuralNPC;
-            active?.DoStartNPCMode(DialogBox.SpriteSwitchMode.Normal);
-            _lastActingNpc = actingNpc;
-        }
-        if (actingNpc == null)
-        {
-            label.text = "Continue";
-            input.gameObject.SetActive(false);
-            return;
-        }
-
-        label.text = ActingButtonPrefix + actingNpc.GetFinalName();
-        if (!input.gameObject.activeSelf)
-        {
-            input.gameObject.SetActive(true);
-            input.ActivateInputField();
-        }
-    }
-
-    internal static bool TrySubmitActingInput()
-    {
-        if (!IsPlayerAway || DialogueInputActors.CurrentNpc == null ||
-            DialogBox.Instance == null)
-        {
-            return false;
-        }
-
-        var input = (TMP_InputField)InputField.GetValue(DialogBox.Instance);
-        var globalCanvas =
-            (CanvasGroup)GlobalCanvasField.GetValue(DialogBox.Instance);
-        if (input == null || string.IsNullOrWhiteSpace(input.text))
-        {
-            return true;
-        }
-        if (globalCanvas == null || !globalCanvas.blocksRaycasts)
-        {
-            return false;
-        }
-
-        string text = input.text;
-        if (!DialogueInputActors.TrySubmit(text))
-        {
-            Notify("The selected NPC input add-on could not submit that line.");
-            return true;
-        }
-
+        box = dialog;
+        group = participants;
+        var next = ChooseNextNpc(active);
+        string name = PlayerName;
+        string present = NeuralNPC.ToAnd(names);
+        var input = Input(box);
+        playerDraft = DialogueInputActors.CurrentNpc == null ? input.text : "";
         input.text = "";
-        return true;
+        IsPlayerAway = true;
+        AddSystemTurn(name + " stepped away and is no longer present in this conversation. "
+            + "The only present speakers are " + present + ". Do not address, consult, wait for, "
+            + "or select " + name + " as a speaker until a system message says that " + name + " returned.");
+        Notify(name + " stepped away. Use Interrupt to rejoin the conversation.");
+        Generate(next, null, null);
     }
 
-    internal static void Rejoin()
+    // Use first occurrences so a repeated entry cannot starve later participants.
+    private static NeuralNPC ChooseNextNpc(NeuralNPC speaker)
     {
-        if (!IsPlayerAway)
+        if (!HasPair(group)) return null;
+        if (!Member(speaker)) speaker = NeuralNPC.currentActiveDialogNeuralNPC;
+        int start = speaker == null ? -1 : group.IndexOf(speaker);
+        for (int i = 1; i <= group.Count; i++)
         {
-            return;
+            int index = (start + i) % group.Count;
+            var npc = group[index];
+            if (npc != null && npc != speaker && group.IndexOf(npc) == index) return npc;
         }
+        return null;
+    }
 
-        List<NeuralNPC> participants = GetParticipants();
+    internal static bool SelectSpeaker(NeuralNPC speaker, NeuralNPC toAsk, ref Task<NeuralNPC> result)
+    {
+        if (!Observing || (!Member(speaker) && !Member(toAsk) &&
+            speaker != NeuralNPC.currentActiveDialogNeuralNPC)) return true;
+        var next = ChooseNextNpc(speaker);
+        if (next == null) Rejoin();
+        result = Task.FromResult(next);
+        return false;
+    }
+
+    internal static void BeforeGeneration(NeuralNPC speaker)
+    {
+        if (!Observing || !Member(speaker)) return;
+        // Keep the actual NPC line last for translation, expression and action queries.
+        // Only a committed continuation needs a boundary for CheckMemoryCompression.
+        AddSystemTurn(null, speaker);
+    }
+
+    private static void AddSystemTurn(string message, NeuralNPC continuing = null)
+    {
+        for (int index = 0; index < group.Count; index++)
+        {
+            var npc = group[index];
+            if (npc == null || npc.dialogElements == null) continue;
+            var history = npc.dialogElements;
+            if (continuing != null)
+            {
+                int i = history.Count - 1;
+                while (i >= 0 && history[i].speakerType == SpeakerType.NewDialogMarker) i--;
+                if (i >= 0 && history[i].speakerType == SpeakerType.System) continue;
+                message ??= "Only the NPCs still present may speak. Next speaker: "
+                    + continuing.GetFinalName() + ".";
+            }
+            else if (AlreadyRecorded(index, history)) continue;
+            history.AddToDialog(SpeakerType.System, message);
+        }
+    }
+
+    private static bool AlreadyRecorded(int index, List<NeuralNPC.DialogElement> history)
+    {
+        for (int i = 0; i < index; i++)
+            if (group[i] != null && ReferenceEquals(history, group[i].dialogElements)) return true;
+        return false;
+    }
+
+    private static void Rejoin()
+    {
+        if (!Observing) return;
+        if (!Member(NeuralNPC.currentActiveDialogNeuralNPC))
+        {
+            var remaining = FirstRemaining();
+            if (remaining == null) { Reset(); return; }
+            NeuralNPC.currentActiveDialogNeuralNPC = remaining;
+        }
+        var dialog = box;
+        string draft = playerDraft;
+        string name = PlayerName;
+        AddSystemTurn(name + " returned and is once again present in the conversation. "
+            + name + " may now be addressed and selected as the next speaker.");
+        Reset();
+        Input(dialog).text = draft;
+        RefreshPortrait(dialog, restore: true);
+        Notify(name + " rejoined the conversation.");
+    }
+
+    private static NeuralNPC FirstRemaining()
+    {
+        foreach (var npc in group)
+            if (npc != null) return npc;
+        return null;
+    }
+
+    internal static void Reset()
+    {
+        if (!IsPlayerAway) return;
         IsPlayerAway = false;
-        _lastActingNpc = null;
-        string playerName = GetPlayerName();
-        if (participants.Count > 0)
-        {
-            AddSystemTurn(
-                participants,
-                playerName + " returned and is once again present in the "
-                + "conversation. " + playerName + " may now be addressed and "
-                + "selected as the next speaker.");
-        }
-
+        group = null;
+        box = null;
+        queued = null;
+        playerDraft = null;
+        ClearInputState();
         DialogueInputActors.ClearAll();
-        NeuralNPC active = NeuralNPC.currentActiveDialogNeuralNPC;
-        active?.DoStartNPCMode(DialogBox.SpriteSwitchMode.Normal);
-        Notify(playerName + " rejoined the conversation.");
-    }
-
-    internal static void ExitWithoutReturn()
-    {
-        if (!IsPlayerAway)
-        {
-            return;
-        }
-
-        IsPlayerAway = false;
-        _lastActingNpc = null;
-        DialogueInputActors.ClearAll();
-    }
-
-    private static List<NeuralNPC> GetParticipants()
-    {
-        return (NeuralNPC.multiDialogParticipants
-                ?? new List<NeuralNPC>())
-            .Where(npc => npc != null)
-            .Distinct()
-            .ToList();
-    }
-
-    private static void AddSystemTurn(
-        IEnumerable<NeuralNPC> participants,
-        string text)
-    {
-        foreach (NeuralNPC participant in participants)
-        {
-            participant.dialogElements.AddToDialog(SpeakerType.System, text);
-        }
-    }
-
-    private static string GetPlayerName()
-    {
-        return Player.Instance != null
-            ? Player.Instance.playerName
-            : "The player";
     }
 
     private static void Notify(string message)
     {
-        if (UpperNotificationUI.Instance != null)
-        {
-            UpperNotificationUI.Instance.OneOff(message);
-        }
+        if (UpperNotificationUI.Instance != null) UpperNotificationUI.Instance.OneOff(message);
     }
 }
 
-[HarmonyPatch(typeof(NeuralNPC), "GetNextMultiSpeaker")]
-internal static class AwaySpeakerSelectionPatch
+[HarmonyPatch]
+internal static class DialoguePatches
 {
-    private static bool Prefix(
-        NeuralNPC speaker,
-        ref Task<NeuralNPC> __result)
+    [HarmonyPrefix, HarmonyPatch(typeof(NeuralNPC), "GetNextMultiSpeaker")]
+    private static bool Select(NeuralNPC speaker, NeuralNPC toAsk, ref Task<NeuralNPC> __result,
+        bool __runOriginal) => __runOriginal &&
+        ConversationObserverController.SelectSpeaker(speaker, toAsk, ref __result);
+
+    [HarmonyPrefix, HarmonyPatch(typeof(NeuralNPC), "GenerateMultiDialog")]
+    private static void Generating(NeuralNPC speaker, bool __runOriginal)
     {
-        if (!ConversationObserverController.IsPlayerAway)
-        {
-            return true;
-        }
-
-        NeuralNPC nextSpeaker =
-            ConversationObserverController.ChooseNextNpc(speaker);
-        if (nextSpeaker == null)
-        {
-            ConversationObserverController.Rejoin();
-        }
-        else
-        {
-            // Silverpine's native history pruner expects a Player or System
-            // entry to separate runs of NPC turns. Without this boundary, a
-            // sufficiently long away-mode exchange can leave only dialog
-            // markers and make its First(...) call throw.
-            ConversationObserverController.RecordAwayContinuationBoundary(
-                nextSpeaker);
-        }
-        __result = Task.FromResult(nextSpeaker);
-        return false;
+        if (__runOriginal) ConversationObserverController.BeforeGeneration(speaker);
     }
-}
 
-[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.StartNPCMode))]
-internal static class AwayPortraitPatch
-{
-    private static void Prefix(
-        ref Sprite playerSprite,
-        ref float playerSpriteScale,
-        ref Vector2 playerSpriteOffset)
+    [HarmonyPrefix, HarmonyPatch(typeof(NeuralNPC), "DisplayMultiDialogText")]
+    private static void DisplayGroup(NeuralNPC nextSpeaker, bool __runOriginal)
     {
-        if (!ConversationObserverController.TryGetCounterpart(
-                out NeuralNPC counterpart))
-        {
-            return;
-        }
-
-        playerSprite = counterpart.GetDialogSprite();
-        ConversationObserverController.GetPlayerSidePortraitPlacement(
-            counterpart,
-            out playerSpriteScale,
-            out playerSpriteOffset);
+        if (__runOriginal) ConversationObserverController.SetQueuedSpeaker(nextSpeaker);
     }
-}
 
-[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.SendInput))]
-internal static class AwayActingInputPatch
-{
-    [HarmonyPriority(Priority.First)]
-    private static bool Prefix()
+    [HarmonyPrefix, HarmonyPriority(Priority.Last)]
+    [HarmonyPatch(typeof(DialogBox), nameof(DialogBox.DisplayText))]
+    private static void Display(Action<string> inputCallback, bool __runOriginal)
     {
-        return !ConversationObserverController.TrySubmitActingInput();
+        if (__runOriginal) ConversationObserverController.Display(inputCallback);
     }
-}
 
-[HarmonyPatch(typeof(DialogBox), "Update")]
-internal static class AwayRuntimeUpdatePatch
-{
-    private static void Postfix()
-    {
-        ConversationObserverController.UpdateActingInput();
-    }
-}
+    // Respect modal/hidden UI guards before handling a turn. Run ahead of
+    // providers that implement their own fallback for normal player input.
+    [HarmonyPrefix, HarmonyPriority(Priority.Low)]
+    [HarmonyBefore("salt.silverpine.dialogueimpersonator")]
+    [HarmonyPatch(typeof(DialogBox), nameof(DialogBox.SendInput))]
+    private static bool Send(DialogBox __instance, bool __runOriginal) =>
+        __runOriginal && ConversationObserverController.AllowInput(__instance);
 
-[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.StopContinueOnlyMode))]
-internal static class AwayInterruptPatch
-{
-    [HarmonyPriority(Priority.First)]
-    private static void Prefix()
+    [HarmonyPostfix, HarmonyPatch(typeof(DialogBox), "Update")]
+    private static void Update(DialogBox __instance, bool __runOriginal)
     {
-        ConversationObserverController.Rejoin();
+        if (__runOriginal) ConversationObserverController.Tick(__instance);
     }
-}
 
-[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.EndDialog))]
-internal static class AwayEndDialogPatch
-{
-    [HarmonyPriority(Priority.First)]
-    private static void Prefix()
-    {
-        ConversationObserverController.ExitWithoutReturn();
-    }
-}
+    [HarmonyPrefix, HarmonyPatch(typeof(DialogBox), nameof(DialogBox.StopContinueOnlyMode))]
+    private static bool Stop(DialogBox __instance) => ConversationObserverController.AllowStop(__instance);
 
-[HarmonyPatch(typeof(DialogBox), nameof(DialogBox.CloseBox))]
-internal static class AwayCloseBoxPatch
-{
-    private static void Postfix()
+    [HarmonyPrefix, HarmonyPatch(typeof(DialogBox), nameof(DialogBox.StartContinueOnlyMode))]
+    private static bool Start(DialogBox __instance, bool __runOriginal) =>
+        __runOriginal && ConversationObserverController.AllowStart(__instance);
+
+    [HarmonyPostfix, HarmonyPatch(typeof(DialogBox), nameof(DialogBox.StopContinueOnlyMode))]
+    private static void Stopped(DialogBox __instance, bool __runOriginal)
     {
-        ConversationObserverController.ExitWithoutReturn();
+        if (__runOriginal) ConversationObserverController.Interrupted(__instance);
     }
+
+    [HarmonyPostfix, HarmonyPatch(typeof(DialogBox), nameof(DialogBox.CloseBox))]
+    private static void Closed(DialogBox __instance)
+    {
+        // EndDialog can refuse Leave, e.g. during a guard conversation.
+        if (!__instance.isOpen) ConversationObserverController.Closed(__instance);
+    }
+
+    [HarmonyPrefix, HarmonyPatch(typeof(NeuralNPC), "TriggerDialog")]
+    private static void StartSolo() => ConversationObserverController.NewConversation();
+
+    [HarmonyPrefix, HarmonyPatch(typeof(NeuralNPC), "TriggerMultiDialog")]
+    private static void StartGroup() => ConversationObserverController.NewConversation();
+
+    [HarmonyPrefix, HarmonyPatch(typeof(SerializationManager), nameof(SerializationManager.Load), typeof(string))]
+    private static void Load() => ConversationObserverController.NewConversation();
 }
